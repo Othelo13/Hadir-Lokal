@@ -3,6 +3,7 @@ import path from 'node:path';
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { root, sqlite } from './storage.mjs';
 import api from './api.mjs';
+import { bodyLimit } from './absence-attachment.mjs';
 import { resolveRuntimeConfig } from './runtime-config.mjs';
 import { isSafeStaticFile } from './storage-paths.mjs';
 const { port, host, development, publicOrigin, ignoredPublicOrigin } = resolveRuntimeConfig();
@@ -30,13 +31,13 @@ const headers = {
   'Referrer-Policy': 'same-origin',
   'Permissions-Policy': 'camera=(self), microphone=(), geolocation=()',
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; frame-src blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
 };
 const developmentHeaders = {
   ...headers,
   'Cache-Control': 'no-store',
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ${socketOrigins}; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'".replace(
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ${socketOrigins}; font-src 'self'; frame-src blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'".replace(
       '${socketOrigins}',
       `ws://127.0.0.1:${port} ws://localhost:${port}`,
     ),
@@ -70,9 +71,9 @@ const server = http.createServer(async (req, res) => {
       let total = 0;
       for await (const chunk of req) {
         total += chunk.length;
-        if (total > 2600000) {
+        if (total > bodyLimit(req.method,url.searchParams)) {
           res.writeHead(413, headers);
-          res.end('Foto terlalu besar.');
+          res.end('Ukuran permintaan terlalu besar.');
           return;
         }
         chunks.push(chunk);

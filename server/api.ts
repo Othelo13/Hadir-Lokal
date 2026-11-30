@@ -5,29 +5,19 @@ import jsQR from 'jsqr';
 import jpeg from 'jpeg-js';
 import QRCode from 'qrcode';
 import { SET_MEMBER_ROLE_SQL, deleteEmployee } from './member-policy.mjs';
+import { isAbsenceAction, handleAbsenceAction } from './absence-api.mjs';
+import { bodyLimit } from './absence-attachment.mjs';
+import { handleDailyRecap } from './daily-recap-api.mjs';
+import { handleDailyRecapDetail } from './daily-recap-detail.mjs';
+import { handleMemberRecap } from './member-recap.mjs';
+import { scheduleAt } from './member-schedule-history.mjs';
+import { assertAttendanceAllowed } from './absence-service.mjs';
+import { commitAttendance, authorizeAttendanceRetake, officeLocal as local } from './attendance-write.mjs';
 export const dynamic = 'force-dynamic';
 const json = (v: unknown, status = 200) =>
   Response.json(v, { status, headers: { 'Cache-Control': 'no-store' } });
 function fail(message: string, status = 400): never {
   throw Object.assign(new Error(message), { status });
-}
-function local(now: Date, zone: string) {
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: zone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-    weekday: 'short',
-  }).formatToParts(now);
-  const p = Object.fromEntries(parts.map((p) => [p.type, p.value]));
-  return {
-    date: `${p.year}-${p.month}-${p.day}`,
-    clock: `${p.hour}:${p.minute}`,
-    day: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(p.weekday),
-  };
 }
 async function handle(req: Request) {
   const url = new URL(req.url);
@@ -35,14 +25,17 @@ async function handle(req: Request) {
   if (req.method === 'POST') {
     if (req.headers.get('origin') !== url.origin) fail('Permintaan tidak diizinkan.', 403);
     const raw = await req.text();
-    if (raw.length > 2600000) fail('Ukuran foto terlalu besar.');
+    if (Buffer.byteLength(raw, 'utf8') > bodyLimit(req.method,url.searchParams)) fail('Ukuran permintaan terlalu besar.',413);
     try {
       body = JSON.parse(raw);
     } catch {
       fail('Permintaan tidak valid.');
     }
   }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) fail('Permintaan tidak valid.');
   const action = body.action || url.searchParams.get('action') || 'state';
+  if (typeof action !== 'string') fail('Tindakan tidak valid.');
+  if (req.method === 'POST' && url.searchParams.get('action') === 'absence-submit' && action !== 'absence-submit') fail('Tindakan tidak sesuai.');
   const authentication = await authAction(req, action, body);
   if (authentication) return authentication;
   const me = currentUser(req);
@@ -52,6 +45,19 @@ async function handle(req: Request) {
   const admin = me.role === 'admin';
   if (!apiRateLimiter.allow(me.user_id, action))
     fail('Terlalu banyak permintaan. Coba lagi beberapa menit.', 429);
+  if (isAbsenceAction(action)) {
+    const result = handleAbsenceAction(sqlite, me.user_id, action, req.method, url.searchParams, body);
+    return result instanceof Response ? result : json(result, action === 'absence-submit' ? 201 : 200);
+  }
+  if (action === 'member-recap') {
+    return json(handleMemberRecap(sqlite, me.user_id, req.method, url.searchParams, () => currentUser(req)));
+  }
+  if (action === 'daily-recap') {
+    return json(handleDailyRecap(sqlite, me.user_id, req.method, url.searchParams, () => currentUser(req)));
+  }
+  if (action === 'daily-recap-detail') {
+    return json(handleDailyRecapDetail(sqlite, me.user_id, req.method, url.searchParams, () => currentUser(req)));
+  }
   const settings = await db.prepare('SELECT * FROM config WHERE id=1').first<any>();
   const today = local(new Date(), settings.timezone);
   if (action === 'state') {
@@ -66,9 +72,22 @@ async function handle(req: Request) {
         ? 'SELECT id,user_id,email,name,date,kind,time,reason,cancelled_by,cancelled_at,retry_authorized_at FROM attendance_cancellations ORDER BY time DESC LIMIT 2000'
         : 'SELECT id,user_id,email,name,date,kind,time,reason,cancelled_by,cancelled_at,retry_authorized_at FROM attendance_cancellations WHERE user_id=? ORDER BY time DESC LIMIT 1000'
     ).all(...(admin ? [] : [user.userId]));
+    const timezones = new Map<string, string | null>();
+    const historicalTimezone = (value: string): string | null => {
+      if (!timezones.has(value)) {
+        const instant = new Date(value);
+        timezones.set(value, Number.isFinite(instant.valueOf())
+          ? scheduleAt(sqlite, instant).schedule?.timezone ?? null : null);
+      }
+      return timezones.get(value) ?? null;
+    };
     const allRecords = [...history.results, ...cancellations.map((item: any) => ({
       ...item, cancelled: true, review: 'cancelled', photo: null, status: 'cancelled'
-    }))].sort((a: any,b: any) => b.time.localeCompare(a.time));
+    }))].map((item: any) => ({
+      ...item,
+      timezone: historicalTimezone(item.time),
+      cancelledTimezone: item.cancelled_at ? historicalTimezone(item.cancelled_at) : null,
+    })).sort((a: any,b: any) => b.time.localeCompare(a.time));
     const people = admin
       ? (
           await db
@@ -108,6 +127,7 @@ async function handle(req: Request) {
   if ((action === 'challenge' || action === 'attendance') && me.role !== 'employee')
     fail('Absensi hanya tersedia untuk anggota magang.', 403);
   if (action === 'challenge') {
+    assertAttendanceAllowed(sqlite, user.userId, today.date);
     const id = crypto.randomUUID();
     await db.prepare('DELETE FROM challenges WHERE expires < ?').bind(Date.now()).run();
     await db
@@ -118,6 +138,7 @@ async function handle(req: Request) {
   }
   if (action === 'attendance') {
     if (!['in', 'out'].includes(body.kind)) fail('Jenis absensi tidak valid.');
+    assertAttendanceAllowed(sqlite, user.userId, today.date);
     if (!JSON.parse(settings.days).includes(today.day)) fail('Hari ini bukan hari kerja.');
     if (body.kind === 'in' && today.clock > settings.start && !settings.allow_late)
       fail('Absen masuk ditutup setelah pukul ' + settings.start + '. Hubungi admin.');
@@ -139,12 +160,12 @@ async function handle(req: Request) {
     )
       fail('Absensi ini sudah tercatat hari ini.');
     const latestCancellation = sqlite.prepare(
-      'SELECT retry_authorized_at FROM attendance_cancellations WHERE user_id=? AND date=? AND kind=? ORDER BY cancelled_at DESC LIMIT 1'
+      'SELECT retry_authorized_at FROM attendance_cancellations WHERE user_id=? AND date=? AND kind=? ORDER BY cancelled_at DESC,rowid DESC LIMIT 1'
     ).get(user.userId, today.date, body.kind);
     if (latestCancellation && !latestCancellation.retry_authorized_at)
       fail('Absensi sebelumnya dibatalkan. Hubungi admin untuk izin absensi ulang.', 403);
     const challenge = await db
-      .prepare('DELETE FROM challenges WHERE id=? AND user_id=? AND expires>? RETURNING id')
+      .prepare('SELECT id FROM challenges WHERE id=? AND user_id=? AND expires>?')
       .bind(body.challenge, user.userId, Date.now())
       .first();
     if (!challenge) fail('Sesi kamera kedaluwarsa. Buka kamera kembali.');
@@ -180,26 +201,13 @@ async function handle(req: Request) {
     const key = `selfies/${user.userId}/${id}.jpg`;
     await bucket.put(key, bytes, { httpMetadata: { contentType: 'image/jpeg' } });
     try {
-      await db
-        .prepare(
-          'INSERT INTO records (id,user_id,email,name,date,kind,time,status,photo,qr,review) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-        )
-        .bind(
-          id,
-          user.userId,
-          email,
-          me.name,
-          today.date,
-          body.kind,
-          new Date().toISOString(),
-          body.kind === 'in' && today.clock > settings.start ? 'late' : 'ontime',
-          key,
-          code.id,
-          'pending',
-        )
-        .run();
-    } catch {
+      commitAttendance(sqlite, {
+        id, userId: user.userId, expectedDate: today.date, expectedTimezone: settings.timezone,
+        kind: body.kind, challenge: body.challenge, photo: key, qr: code.id,
+      }, () => currentUser(req));
+    } catch (error: any) {
       await bucket.delete(key);
+      if (error.status) throw error;
       fail('Absensi sudah tercatat atau gagal disimpan. Muat ulang sebelum mencoba lagi.');
     }
     return json({ ok: true });
@@ -305,6 +313,8 @@ async function handle(req: Request) {
     let row: any;
     sqlite.exec('BEGIN IMMEDIATE');
     try {
+      const actor = currentUser(req);
+      if (!actor || actor.role !== 'admin' || actor.user_id !== user.userId) fail('Hak admin Anda sudah berubah.',403);
       row = sqlite.prepare('SELECT * FROM records WHERE id=?').get(body.id);
       if (!row) fail('Catatan absensi tidak ditemukan atau sudah dibatalkan.', 404);
       if (row.kind === 'in' && sqlite.prepare(
@@ -331,17 +341,7 @@ async function handle(req: Request) {
   if (action === 'authorize-retake') {
     if (typeof body.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(body.id))
       fail('Pilih catatan pembatalan yang valid.');
-    const row: any = sqlite.prepare('SELECT * FROM attendance_cancellations WHERE id=?').get(body.id);
-    if (!row) fail('Catatan pembatalan tidak ditemukan.',404);
-    if (row.date !== today.date) fail('Izin absensi ulang hanya tersedia pada hari yang sama.',409);
-    if (sqlite.prepare('SELECT id FROM records WHERE user_id=? AND date=? AND kind=?')
-      .get(row.user_id,row.date,row.kind)) fail('Absensi aktif sudah tercatat.',409);
-    const latest: any = sqlite.prepare(
-      'SELECT id FROM attendance_cancellations WHERE user_id=? AND date=? AND kind=? ORDER BY cancelled_at DESC LIMIT 1'
-    ).get(row.user_id,row.date,row.kind);
-    if (latest.id !== row.id) fail('Berikan izin melalui pembatalan terbaru.',409);
-    sqlite.prepare('UPDATE attendance_cancellations SET retry_authorized_at=?,retry_authorized_by=? WHERE id=?')
-      .run(new Date().toISOString(),user.userId,row.id);
+    authorizeAttendanceRetake(sqlite, body.id, user.userId, () => currentUser(req));
     return json({ok:true});
   }
   if (action === 'review') {

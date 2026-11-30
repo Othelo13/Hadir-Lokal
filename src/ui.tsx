@@ -1,4 +1,6 @@
 import PasswordInput from './PasswordInput';
+import MemberRecapTable from './MemberRecapTable';
+import AbsenceRequests from './AbsenceRequests';
 import { buildAttendanceExcel } from './excel-export';
 import { paginate } from './pagination';
 import { useEffect, useRef, useState } from 'react';
@@ -21,6 +23,7 @@ import {
   Users,
   X,
   CalendarDays,
+  ClipboardList,
   ScanFace,
   Menu,
   Search,
@@ -275,12 +278,14 @@ export default function Dashboard() {
       setNotice('Gagal membuat file Excel. Silakan coba kembali.');
     }
   }
-  function fmtTime(t: string) {
-    return new Date(t).toLocaleTimeString('id-ID', {
-      timeZone: data?.settings?.timezone,
+  function fmtTime(t: string, historicalZone?: string | null) {
+    const timezone = historicalZone === undefined ? data?.settings?.timezone : historicalZone;
+    const clock = new Date(t).toLocaleTimeString('id-ID', {
+      timeZone: timezone ?? 'UTC',
       hour: '2-digit',
       minute: '2-digit',
     });
+    return clock + (historicalZone === null ? ' UTC' : '');
   }
   if (!data)
     return (
@@ -445,7 +450,9 @@ export default function Dashboard() {
   const nav: any[] = [
     ['overview', 'Ringkasan', LayoutDashboard],
     ...(!admin ? [['attendance', 'Absensi saya', ScanFace]] : []),
-    ['history', admin ? 'Rekap absensi' : 'Riwayat absensi', CalendarDays],
+    ...(admin ? [['recap', 'Rekap absensi', CalendarDays]] : []),
+    ['history', admin ? 'Riwayat & ekspor' : 'Riwayat absensi', Clock3],
+    ['absence', 'Izin & sakit', ClipboardList],
     ['account', 'Akun saya', ShieldCheck],
     ...(admin
       ? [
@@ -458,7 +465,9 @@ export default function Dashboard() {
   const titles: any = {
     overview: 'Ringkasan',
     attendance: 'Absensi saya',
-    history: admin ? 'Rekap absensi' : 'Riwayat absensi',
+    recap: 'Rekap absensi',
+    absence: 'Izin & sakit',
+    history: admin ? 'Riwayat & ekspor' : 'Riwayat absensi',
     members: 'Anggota magang',
     qr: 'QR kantor',
     settings: 'Pengaturan',
@@ -534,7 +543,7 @@ export default function Dashboard() {
               <td>
                 <span className={'kind ' + r.kind}>{r.kind === 'in' ? '↘ Masuk' : '↗ Pulang'}</span>
               </td>
-              <td className="time">{fmtTime(r.time)}</td>
+              <td className="time">{fmtTime(r.time, r.timezone)}</td>
               <td>
                 <span className={'badge ' + (r.cancelled ? 'danger' : r.status === 'late' ? 'amber' : 'green')}>
                   {r.cancelled ? 'Dibatalkan' : r.status === 'late' ? 'Terlambat' : 'Tepat waktu'}
@@ -678,6 +687,10 @@ export default function Dashboard() {
                   ? 'Hari yang baik dimulai dengan hadir. Pantau kehadiran tim di sini.'
                   : tab === 'attendance'
                     ? 'Ambil selfie bersama QR kantor untuk mencatat kehadiranmu.'
+                    : tab === 'recap'
+                      ? 'Ringkasan jumlah hari hadir, tidak hadir, izin, dan sakit setiap anggota magang.'
+                    : tab === 'absence'
+                      ? admin ? 'Tinjau dan kelola pengajuan izin atau sakit anggota.' : 'Ajukan izin atau sakit dan pantau status persetujuannya.'
                     : tab === 'qr'
                       ? 'Buat, cetak, dan kelola QR yang ditempel di kantor.'
                       : tab === 'members'
@@ -746,7 +759,7 @@ export default function Dashboard() {
                   </p>
                   <button
                     className="button cream"
-                    onClick={() => setTab(admin ? 'history' : 'attendance')}
+                    onClick={() => setTab(admin ? 'recap' : 'attendance')}
                   >
                     {admin ? 'Buka rekap absensi' : 'Buka absensi saya'} <ArrowUpRight size={18} />
                   </button>
@@ -976,6 +989,8 @@ export default function Dashboard() {
               </section>
             </div>
           )}
+          {admin && tab === 'recap' && <MemberRecapTable key={data.me.user_id} officeToday={data.today.date} />}
+          {tab === 'absence' && <AbsenceRequests key={data.me.user_id} admin={admin} />}
           {tab === 'history' && (
             <>
               <section className="panel">
@@ -1668,7 +1683,7 @@ export default function Dashboard() {
             />
             <h3>{photo.name}</h3>
             <p>
-              {photo.date} · {fmtTime(photo.time)} · {photo.kind === 'in' ? 'Masuk' : 'Pulang'}
+              {photo.date} · {fmtTime(photo.time, photo.timezone)} · {photo.kind === 'in' ? 'Masuk' : 'Pulang'}
             </p>
             <span className="badge">{reviews[photo.review]}</span>
             {admin && (
