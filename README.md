@@ -28,9 +28,12 @@ Aplikasi berjalan secara lokal (*local-first*), tanpa memerlukan layanan cloud u
 | Meninjau bukti foto dan status kehadiran | Melihat status peninjauan absensi |
 | Memfilter rekap dan mengekspor Excel (.xlsx) | Mengakses aplikasi melalui akun pribadi |
 | Mengelola peran dan status anggota | — |
+| Meninjau dan memutuskan pengajuan Izin & Sakit | Mengajukan Izin & Sakit dengan lampiran opsional |
 
 > [!NOTE]
 > Sistem **memvalidasi QR pada foto**, bukan mengenali identitas wajah secara otomatis. Bukti wajah diperiksa oleh admin.
+
+Dokumentasi final modul: [Izin & Sakit — aturan bisnis, alur, UAT, dan batasan rilis](docs/izin-sakit-finalisasi-uat.md).
 
 ## Cara kerja
 
